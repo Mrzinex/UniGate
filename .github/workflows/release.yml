@@ -1,0 +1,192 @@
+name: Release
+
+# Tag-driven release: push a tag like v0.1.0 to build the Android APKs
+# (gomobile core AAR + Flutter, split per ABI) and the Windows portable
+# bundle (c-shared core DLL + Flutter), then publish them with SHA-256
+# checksums on a GitHub Release.
+#
+# NOTE: this file is maintained in the repo but the GitHub integration
+# used for day-to-day pushes cannot write .github/workflows, so workflow
+# changes must be committed by the maintainer directly.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  SINGBOX_TAGS: "with_singbox with_quic with_wireguard with_utls"
+
+jobs:
+  android:
+    name: Android APKs (split per ABI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android NDK (gomobile needs it)
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: true
+
+      - name: Build Go core AAR (gomobile)
+        working-directory: core
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          gomobile init
+          mkdir -p ../app/android/app/libs
+          gomobile bind \
+            -tags "$SINGBOX_TAGS" \
+            -target=android/arm64,android/arm,android/amd64 \
+            -androidapi 24 \
+            -javapkg=com.unigate \
+            -o ../app/android/app/libs/unigate.aar \
+            ./mobile
+          ls -lh ../app/android/app/libs/
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configure release signing (optional secrets)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/android/release.keystore
+            cat > app/android/key.properties <<EOF
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          storeFile=../release.keystore
+          storePassword=$ANDROID_STORE_PASSWORD
+          EOF
+            echo "Release signing configured from secrets."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; APKs will be debug-signed and must not be distributed as official releases."
+          fi
+
+      - name: Build APKs
+        working-directory: app
+        run: |
+          python3 ../scripts/generate_icons.py
+          flutter pub get
+          VERSION="${GITHUB_REF_NAME#v}"
+          flutter build apk --release --split-per-abi \
+            --build-name="$VERSION" \
+            --build-number="${{ github.run_number }}"
+          ls -lh build/app/outputs/flutter-apk/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: app/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+
+  windows:
+    name: Windows portable bundle
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+
+      - name: Build Go core DLL (c-shared, mingw)
+        working-directory: core
+        shell: pwsh
+        run: |
+          # The windows runner image ships MinGW gcc; c-shared needs CGO.
+          $gcc = (Get-Command gcc -ErrorAction SilentlyContinue).Source
+          if (-not $gcc) {
+            choco install mingw -y --no-progress
+            $env:Path += ";C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin"
+            $gcc = (Get-Command gcc).Source
+          }
+          Write-Host "Using gcc: $gcc"
+          $env:CGO_ENABLED = "1"
+          $env:CC = $gcc
+          go build -buildmode=c-shared -trimpath `
+            -tags "unigate_cshared unigate_desktop $env:SINGBOX_TAGS" `
+            -ldflags="-s -w" `
+            -o ../app/windows/unigate.dll `
+            ./cmd/unigate-core
+          Get-Item ../app/windows/unigate.dll
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Windows app
+        working-directory: app
+        shell: pwsh
+        run: |
+          python3 ../scripts/generate_icons.py
+          flutter pub get
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          flutter build windows --release `
+            --build-name="$version" `
+            --build-number="${{ github.run_number }}"
+          $bundle = "build/windows/x64/runner/Release"
+          # CMake already installs unigate.dll next to the exe; copy again
+          # defensively so the portable zip is never core-less.
+          Copy-Item windows/unigate.dll "$bundle/unigate.dll" -Force
+          Get-ChildItem $bundle
+
+      - name: Zip portable bundle
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          Compress-Archive `
+            -Path app/build/windows/x64/runner/Release/* `
+            -DestinationPath "UniGate-$version-windows-x64-portable.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: UniGate-*-windows-x64-portable.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum *.apk *.zip > checksums.txt
+          cat checksums.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.apk
+            dist/*.zip
+            dist/checksums.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
