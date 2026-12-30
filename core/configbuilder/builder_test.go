@@ -451,3 +451,42 @@ func TestBuildHydratesStubNodeFromRaw(t *testing.T) {
 		t.Fatalf("hydrated tls/transport missing: %+v", outbound)
 	}
 }
+
+func TestKillSwitchRemovesDirectEgress(t *testing.T) {
+	res, err := Build(Settings{
+		Mode: ModeManual, Nodes: testNodes(t), KillSwitch: true,
+		Routing: RoutingSettings{
+			BypassIran: true, BypassPrivate: true, AdBlock: true,
+			DirectDomains: []string{"direct.example"},
+			DirectIPs:     []string{"203.0.113.7"},
+		},
+		SplitTunnel: SplitTunnelSettings{
+			ExcludePackages:  []string{"ir.bank.app"},
+			ExcludeProcesses: []string{"bank.exe"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := decode(t, res)
+	route := cfg["route"].(map[string]any)
+	rulesJSON, _ := json.Marshal(route["rules"])
+	for _, banned := range []string{"geosite-ir", "geoip-private",
+		"direct.example", "203.0.113.7", "bank.exe", "ip_is_private",
+		`"outbound":"direct"`} {
+		if strings.Contains(string(rulesJSON), banned) {
+			t.Fatalf("kill switch leaked direct rule %q: %s", banned, rulesJSON)
+		}
+	}
+	// AdBlock (block outbound) still applies.
+	if !strings.Contains(string(rulesJSON), "geosite-category-ads-all") {
+		t.Fatalf("adblock rule missing: %s", rulesJSON)
+	}
+	tun := findByTag(cfg["inbounds"].([]any), "tun-in")
+	if _, ok := tun["exclude_package"]; ok {
+		t.Fatalf("kill switch kept exclude_package: %+v", tun)
+	}
+	if tun["strict_route"] != true {
+		t.Fatal("kill switch must force strict_route")
+	}
+}

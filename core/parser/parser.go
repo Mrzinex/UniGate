@@ -45,9 +45,21 @@ func parseText(text string, depth int) (Result, error) {
 	if depth > 3 {
 		return Result{}, errf("import_nesting", "input nested too deeply (base64 inside base64?)")
 	}
-	// JSON object: sing-box config.
-	if strings.HasPrefix(text, "{") {
-		return ParseSingBoxJSON(text)
+	// NapsternetV locked config (magic header, raw or base64).
+	if isNapsternetMagic(text) {
+		return Result{}, napsternetError()
+	}
+	// JSON object/array: sing-box, Xray, SIP008 or single-server ss.
+	if strings.HasPrefix(text, "{") || looksLikeJSONArray(text) {
+		return parseJSONImport(text)
+	}
+	// OpenVPN client profile.
+	if looksLikeOpenVPN(text) {
+		return parseOpenVPN(text)
+	}
+	// Surge/Loon/Quantumult X INI profile.
+	if looksLikeINIProfile(text) {
+		return parseINIProfile(text)
 	}
 	// WireGuard INI.
 	if looksLikeWGConf(text) {
@@ -61,6 +73,10 @@ func parseText(text string, depth int) (Result, error) {
 	if looksLikeClashYAML(text) {
 		return ParseClashYAML(text)
 	}
+	// Single-server Shadowsocks YAML (Outline dynamic-key body).
+	if looksLikeSSYAML(text) {
+		return parseSSYAML(text)
+	}
 
 	lines := nonEmptyLines(text)
 	if len(lines) == 1 {
@@ -71,6 +87,9 @@ func parseText(text string, depth int) (Result, error) {
 				return Result{}, err
 			}
 			return Result{Kind: KindMTProto, MTProto: []MTProtoProxy{proxy}}, nil
+		}
+		if res, handled, err := parseSpecialLine(line); handled {
+			return res, err
 		}
 		scheme := schemeOf(line)
 		if scheme == "http" || scheme == "https" {
@@ -96,6 +115,11 @@ func parseText(text string, depth int) (Result, error) {
 			}
 			inner.Kind = KindBase64
 			return inner, nil
+		}
+		if looksLikeLockedBase64(line) {
+			return Result{}, errf("locked_config",
+				"this looks like a locked/encrypted config file (e.g. NetMod .nm); "+
+					"export a plain JSON config or standard share link from the app instead")
 		}
 		return Result{}, errf("unrecognized_import", "cannot detect import format")
 	}
@@ -127,6 +151,15 @@ func parseURIList(lines []string) (Result, error) {
 				continue
 			}
 			res.MTProto = append(res.MTProto, proxy)
+			continue
+		}
+		if special, handled, err := parseSpecialLine(line); handled {
+			if err != nil {
+				res.Warnings = append(res.Warnings, "skipped line: "+err.Error())
+				continue
+			}
+			res.Nodes = append(res.Nodes, special.Nodes...)
+			res.Warnings = append(res.Warnings, special.Warnings...)
 			continue
 		}
 		node, err := ParseURI(line)
@@ -208,13 +241,29 @@ func tryDecodeBase64Blob(s string) (string, bool) {
 	if text == "" {
 		return "", false
 	}
-	if strings.HasPrefix(text, "{") || looksLikeWGConf(text) || looksLikeClashYAML(text) {
+	if strings.HasPrefix(text, "{") || looksLikeJSONArray(text) ||
+		looksLikeWGConf(text) || looksLikeClashYAML(text) ||
+		looksLikeOpenVPN(text) || looksLikeINIProfile(text) ||
+		looksLikeSSYAML(text) || isNapsternetMagic(text) {
 		return text, true
 	}
 	for _, line := range nonEmptyLines(text) {
 		if uriSchemes[schemeOf(line)] || isMTProtoLink(line) {
 			return text, true
 		}
+		if _, handled, _ := parseSpecialLine(line); handled {
+			return text, true
+		}
 	}
 	return "", false
+}
+
+// looksLikeJSONArray distinguishes a JSON array of configs from INI
+// section headers like [Interface] / [Proxy].
+func looksLikeJSONArray(text string) bool {
+	if !strings.HasPrefix(text, "[") {
+		return false
+	}
+	rest := strings.TrimSpace(text[1:])
+	return strings.HasPrefix(rest, "{")
 }

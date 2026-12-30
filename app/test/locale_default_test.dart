@@ -17,7 +17,7 @@ void main() {
       expect(
         resolveAppLocale(
           'system',
-          const <Locale>[Locale('de'), Locale('fa'), Locale('en')],
+          const <Locale>[Locale('ja'), Locale('fa'), Locale('en')],
         ),
         const Locale('fa'),
       );
@@ -25,7 +25,7 @@ void main() {
 
     test('unsupported device locales fall back to English', () {
       expect(
-        resolveAppLocale('system', const <Locale>[Locale('de')]),
+        resolveAppLocale('system', const <Locale>[Locale('ja')]),
         const Locale('en'),
       );
       expect(resolveAppLocale('system', const <Locale>[]), const Locale('en'));

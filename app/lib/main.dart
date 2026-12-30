@@ -13,6 +13,7 @@ import 'platform/app_tray.dart';
 import 'features/home/home_screen.dart';
 import 'features/profiles/profiles_screen.dart';
 import 'features/settings/settings_screen.dart';
+import 'design/liquid_glass.dart';
 import 'l10n/app_strings.dart';
 
 void main() {
@@ -141,50 +142,6 @@ class _UniGateAppState extends ConsumerState<UniGateApp>
     if (mounted) setState(() {});
   }
 
-  ThemeData _theme(Brightness brightness) {
-    const seed = Color(0xFF0E7C86);
-    final scheme = ColorScheme.fromSeed(
-      seedColor: seed,
-      brightness: brightness,
-    );
-    // One place for spacing / touch targets so screens stay
-    // consistent: 48dp minimum targets, floating snackbars that
-    // clear the bottom navigation, uniform card shape.
-    return ThemeData(
-      useMaterial3: true,
-      colorScheme: scheme,
-      visualDensity: VisualDensity.standard,
-      cardTheme: CardThemeData(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
-      ),
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          minimumSize: const Size(48, 48),
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-        ),
-      ),
-      textButtonTheme: TextButtonThemeData(
-        style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
-      ),
-      iconButtonTheme: IconButtonThemeData(
-        style: IconButton.styleFrom(minimumSize: const Size(48, 48)),
-      ),
-      chipTheme: const ChipThemeData(
-        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      ),
-      listTileTheme: const ListTileThemeData(minTileHeight: 56),
-      snackBarTheme: const SnackBarThemeData(
-        behavior: SnackBarBehavior.floating,
-      ),
-      inputDecorationTheme: const InputDecorationTheme(
-        border: OutlineInputBorder(),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     // Only theme/locale rebuild the whole app; watching all of
@@ -192,11 +149,10 @@ class _UniGateAppState extends ConsumerState<UniGateApp>
     final appearance = ref.watch(
       settingsProvider.select((s) => (s.themeMode, s.localeChoice)),
     );
-    final themeMode = switch (appearance.$1) {
-      'dark' => ThemeMode.dark,
-      'light' => ThemeMode.light,
-      _ => ThemeMode.system,
-    };
+    final palette = GlassPalettes.resolve(
+      appearance.$1,
+      WidgetsBinding.instance.platformDispatcher.platformBrightness,
+    );
     return MaterialApp(
       title: 'UniGate',
       debugShowCheckedModeBanner: false,
@@ -211,16 +167,16 @@ class _UniGateAppState extends ConsumerState<UniGateApp>
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      themeMode: themeMode,
-      theme: _theme(Brightness.light),
-      darkTheme: _theme(Brightness.dark),
-      home: const AppShell(),
+      theme: palette.toThemeData(),
+      home: AppShell(palette: palette),
     );
   }
 }
 
 class AppShell extends ConsumerStatefulWidget {
-  const AppShell({super.key});
+  const AppShell({super.key, required this.palette});
+
+  final GlassPalette palette;
 
   @override
   ConsumerState<AppShell> createState() => _AppShellState();
@@ -249,47 +205,55 @@ class _AppShellState extends ConsumerState<AppShell> {
         );
       ref.read(settingsErrorProvider.notifier).state = null;
     });
-    return Scaffold(
-      body: IndexedStack(
-        index: _index,
-        children: <Widget>[
-          if (_visited.contains(0))
-            const HomeScreen()
-          else
-            const SizedBox.shrink(),
-          if (_visited.contains(1))
-            const ProfilesScreen()
-          else
-            const SizedBox.shrink(),
-          if (_visited.contains(2))
-            const SettingsScreen()
-          else
-            const SizedBox.shrink(),
-        ],
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: (index) => setState(() {
-          _index = index;
-          _visited.add(index);
-        }),
-        destinations: <NavigationDestination>[
-          NavigationDestination(
-            icon: const Icon(Icons.home_outlined),
-            selectedIcon: const Icon(Icons.home),
-            label: strings.home,
+    return GlassBackground(
+      palette: widget.palette,
+      child: Scaffold(
+        body: Padding(
+          // Clear the floating glass navigation pill.
+          padding: const EdgeInsets.only(bottom: 104),
+          child: IndexedStack(
+            index: _index,
+            children: <Widget>[
+              if (_visited.contains(0))
+                const HomeScreen()
+              else
+                const SizedBox.shrink(),
+              if (_visited.contains(1))
+                const ProfilesScreen()
+              else
+                const SizedBox.shrink(),
+              if (_visited.contains(2))
+                const SettingsScreen()
+              else
+                const SizedBox.shrink(),
+            ],
           ),
-          NavigationDestination(
-            icon: const Icon(Icons.list_alt_outlined),
-            selectedIcon: const Icon(Icons.list_alt),
-            label: strings.profiles,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.settings_outlined),
-            selectedIcon: const Icon(Icons.settings),
-            label: strings.settings,
-          ),
-        ],
+        ),
+        bottomNavigationBar: GlassNavBar(
+          palette: widget.palette,
+          index: _index,
+          onChanged: (index) => setState(() {
+            _index = index;
+            _visited.add(index);
+          }),
+          items: <({IconData icon, IconData selectedIcon, String label})>[
+            (
+              icon: Icons.home_outlined,
+              selectedIcon: Icons.home,
+              label: strings.home,
+            ),
+            (
+              icon: Icons.list_alt_outlined,
+              selectedIcon: Icons.list_alt,
+              label: strings.profiles,
+            ),
+            (
+              icon: Icons.settings_outlined,
+              selectedIcon: Icons.settings,
+              label: strings.settings,
+            ),
+          ],
+        ),
       ),
     );
   }

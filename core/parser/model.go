@@ -26,6 +26,12 @@ const (
 	ProtoHTTP        Protocol = "http"
 	ProtoWireGuard   Protocol = "wireguard"
 	ProtoMTProto     Protocol = "mtproto"
+	ProtoAnyTLS      Protocol = "anytls"
+	ProtoHysteria    Protocol = "hysteria" // Hysteria v1
+	ProtoSSH         Protocol = "ssh"
+	ProtoNaive       Protocol = "naive"
+	ProtoShadowTLS   Protocol = "shadowtls"
+	ProtoOpenVPN     Protocol = "openvpn"
 )
 
 // Import kinds reported in Result.Kind.
@@ -39,6 +45,11 @@ const (
 	KindClashYAML       = "clash_yaml"
 	KindSingBoxJSON     = "singbox_json"
 	KindMTProto         = "mtproto"
+	KindXrayJSON        = "xray_json"
+	KindSIP008          = "sip008"
+	KindINIProfile      = "ini_profile"
+	KindOpenVPN         = "openvpn"
+	KindSSYAML          = "ss_yaml"
 )
 
 // Transport describes a stream transport (ws/grpc/httpupgrade/xhttp/...).
@@ -110,7 +121,11 @@ type Node struct {
 	// Extra carries protocol-specific options that do not merit a field:
 	// packet_encoding, alter_id, plugin, plugin_opts, obfs, obfs_password,
 	// congestion_control, udp_relay_mode, udp_over_stream, zero_rtt,
-	// heartbeat, up_mbps, down_mbps, version (socks), udp (true/false).
+	// heartbeat, up_mbps, down_mbps, version (socks/shadowtls), udp
+	// (true/false), auth_str (hysteria), private_key (ssh), quic (naive),
+	// inner_uri (shadowtls), outline_prefix (ss), and for openvpn: proto,
+	// remotes, ca, cert, key, tls_auth, tls_crypt, key_direction, cipher,
+	// auth.
 	Extra map[string]string `json:"extra,omitempty"`
 
 	Raw string `json:"raw,omitempty"` // original URI / source text, if any
@@ -126,7 +141,8 @@ func (n Node) Addr() string {
 // name/protocol/server/port stub).
 func (n Node) HasCredentials() bool {
 	return n.UUID != "" || n.Password != "" || n.Username != "" ||
-		n.WireGuard != nil
+		n.WireGuard != nil || n.Extra["private_key"] != "" ||
+		n.Extra["inner_uri"] != "" || n.Extra["ca"] != ""
 }
 
 // Hydrated returns a copy of the node with missing connection fields

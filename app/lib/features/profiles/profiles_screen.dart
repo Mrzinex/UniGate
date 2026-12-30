@@ -569,7 +569,10 @@ class _ProfilesScreenState extends ConsumerState<ProfilesScreen> {
     final strings = AppStrings.of(context);
     final picked = await FilePicker.platform.pickFiles(
       type: FileType.custom,
-      allowedExtensions: const <String>['conf', 'zip', 'json', 'txt'],
+      allowedExtensions: const <String>[
+        'conf', 'zip', 'json', 'txt', 'yaml', 'yml', 'ovpn',
+        'nm', 'npv', 'npv2', 'npv3', 'npv4', 'npvt', 'npvs', 'slip',
+      ],
       withData: true,
     );
     if (picked == null || picked.files.isEmpty) return;

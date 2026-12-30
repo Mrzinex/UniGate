@@ -14,6 +14,7 @@ import 'models.dart';
 import 'profile_title.dart';
 import 'secure_store.dart';
 import 'subscription_scheduler.dart';
+import '../platform/windows_system_proxy.dart';
 import 'traffic.dart';
 
 final databaseProvider = Provider<AppDatabase>((ref) => AppDatabase());
@@ -626,6 +627,13 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
           'adblock': true,
           'bypass_private': true,
         },
+      // Smart Routing: local/Iranian traffic direct, ads blocked,
+      // everything else through the tunnel.
+      RoutingPreset.smart => <String, dynamic>{
+          'bypass_iran': true,
+          'bypass_private': true,
+          'adblock': true,
+        },
     };
     routing['direct_domains'] = settings.customDirectDomains;
     routing['proxy_domains'] = settings.customProxyDomains;
@@ -655,12 +663,47 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       }
     }
 
+    // Auto Failover: hand the core every node from the same profile
+    // (falling back to the whole library) and let sing-box urltest
+    // move traffic to the next fastest node when the active one
+    // drops, instead of a single-node config that dies with its node.
+    final nodesJson = <Map<String, dynamic>>[nodeJson];
+    if (settings.autoFailover) {
+      final library = _ref.read(libraryProvider);
+      var siblings = library.nodes
+          .where((n) => n.profileId == node.profileId && n.id != node.id)
+          .toList();
+      if (siblings.isEmpty) {
+        siblings = library.nodes.where((n) => n.id != node.id).toList();
+      }
+      // Cap the group so huge subscriptions stay light; urltest
+      // probes every member on each interval.
+      for (final sibling in siblings.take(24)) {
+        final siblingRaw =
+            await _ref.read(secureStoreProvider).read(sibling.secretKey) ?? '';
+        if (siblingRaw.isEmpty) continue;
+        try {
+          final parsed = await bridge.parseImport(siblingRaw);
+          if (parsed.nodes.isNotEmpty) {
+            nodesJson.add(parsed.nodes.first.nodeJson);
+          }
+        } on Object {
+          // A broken sibling must not block connecting.
+        }
+      }
+    }
+
     return <String, dynamic>{
-      'mode': settings.autoPilot ? 'autopilot' : 'manual',
-      'nodes': <Map<String, dynamic>>[nodeJson],
+      'mode': (settings.autoPilot || settings.autoFailover)
+          ? 'autopilot'
+          : 'manual',
+      'nodes': nodesJson,
+      if (settings.autoFailover) 'urltest_interval': '30s',
+      if (settings.autoFailover) 'urltest_tolerance': 50,
       'selected': node.name,
       'platform': Platform.operatingSystem,
       'gaming': settings.gamingEnabled,
+      'kill_switch': settings.killSwitch,
       'routing': routing,
       'warp': warp,
       'split_tunnel': <String, dynamic>{
@@ -755,6 +798,7 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       step = name;
       stepWatch = Stopwatch()..start();
     }
+
     var stoppedOldEngine = false;
     var startedEngine = false;
     try {
@@ -788,12 +832,12 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
         logStep('stop_previous');
         await _flushSessionTraffic();
         await bridge.stop().timeout(
-          const Duration(seconds: 20),
-          onTimeout: () => throw const CoreUnavailableException(
-            'core_stop_timeout',
-            'Stopping the previous core timed out after 20s.',
-          ),
-        );
+              const Duration(seconds: 20),
+              onTimeout: () => throw const CoreUnavailableException(
+                'core_stop_timeout',
+                'Stopping the previous core timed out after 20s.',
+              ),
+            );
         stoppedOldEngine = true;
         _traffic.end();
         if (generation != _generation) {
@@ -807,8 +851,7 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
         onTimeout: () async {
           try {
             await bridge.stop().timeout(const Duration(seconds: 15));
-          } on Object {
-          }
+          } on Object {}
           throw const CoreUnavailableException(
             'connect_timeout',
             'Connect timed out after 80s at the core_start step; '
@@ -858,6 +901,7 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       );
       log.add('connected tag=${node.tag} protocol=${node.protocol} '
           'total=${total.elapsedMilliseconds}ms');
+      await _applyWindowsSystemProxy();
     } on CoreUnavailableException catch (e) {
       if (generation != _generation) return;
       state = state.copyWith(
@@ -911,6 +955,35 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
     }
   }
 
+  final WindowsSystemProxy _windowsProxy = WindowsSystemProxy();
+
+  /// Windows fallback: while connected, point the per-user system
+  /// proxy at the core's mixed inbound (127.0.0.1:2080) so apps that
+  /// honour it are covered even when TUN elevation is unavailable.
+  /// Previous proxy values are restored on disconnect.
+  Future<void> _applyWindowsSystemProxy() async {
+    if (!Platform.isWindows) return;
+    if (!_ref.read(settingsProvider).windowsSystemProxy) return;
+    try {
+      await _windowsProxy.enable(host: '127.0.0.1', port: 2080);
+      _ref.read(diagnosticsLogProvider).add('windows system proxy enabled');
+    } on Object catch (e) {
+      _ref.read(diagnosticsLogProvider).add('windows system proxy failed: $e');
+    }
+  }
+
+  Future<void> _clearWindowsSystemProxy() async {
+    if (!Platform.isWindows || !_windowsProxy.isEnabledByUs) return;
+    try {
+      await _windowsProxy.disable();
+      _ref.read(diagnosticsLogProvider).add('windows system proxy restored');
+    } on Object catch (e) {
+      _ref
+          .read(diagnosticsLogProvider)
+          .add('windows system proxy restore failed: $e');
+    }
+  }
+
   Future<void> disconnect() async {
     if (state.busy) return;
     state = state.copyWith(
@@ -930,6 +1003,7 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       notice: ConnectionNotice.none,
     );
     Object? failure;
+    await _clearWindowsSystemProxy();
     try {
       await _ref.read(coreBridgeProvider).stop();
     } on Object catch (e) {

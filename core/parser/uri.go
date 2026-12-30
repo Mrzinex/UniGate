@@ -16,6 +16,9 @@ var uriSchemes = map[string]bool{
 	"socks": true, "socks5": true, "socks4": true,
 	"http": true, "https": true,
 	"wg": true, "wireguard": true, "tg": true,
+	"anytls": true, "hysteria": true, "hy": true, "ssh": true,
+	"naive+https": true, "naive+quic": true, "naive": true,
+	"shadowtls": true,
 }
 
 // schemeOf returns the lower-case scheme of a URI-ish string, or "".
@@ -57,6 +60,20 @@ func ParseURI(raw string) (Node, error) {
 		return parseHTTPProxy(raw)
 	case "wg", "wireguard":
 		return parseWGURI(raw)
+	case "anytls":
+		return parseAnyTLS(raw)
+	case "hysteria", "hy":
+		return parseHysteria(raw)
+	case "ssh":
+		return parseSSH(raw)
+	case "naive+https", "naive+quic", "naive":
+		return parseNaive(raw)
+	case "shadowtls":
+		return parseShadowTLS(raw)
+	case "masque":
+		return Node{}, masqueError()
+	case "slipnet-enc", "slipnet-bundle-enc":
+		return Node{}, lockedConfigError("SlipNet encrypted")
 	case "tg":
 		return Node{}, errf("mtproto_separate", "tg:// proxy is not a traffic node; use ParseMTProto")
 	default:
@@ -489,6 +506,10 @@ func parseShadowsocks(raw string) (Node, error) {
 		Server: host, Port: port, Method: method, Password: password, Raw: raw,
 	}
 	n.SetExtra("plugin", query.Get("plugin"))
+	// Outline access keys may carry outline=1 and a prefix= byte-prefix
+	// obfuscation parameter. sing-box has no equivalent; keep it in Extra
+	// so the builder can warn instead of silently dropping it.
+	n.SetExtra("outline_prefix", query.Get("prefix"))
 	if plugin := query.Get("plugin"); plugin != "" {
 		// SIP002 plugin value: "name;opts"
 		if pname, opts, ok := strings.Cut(plugin, ";"); ok {
@@ -743,4 +764,179 @@ func validateWGKey(key string) error {
 		return errf("invalid_wg_key", "wireguard key must be base64-encoded 32 bytes")
 	}
 	return nil
+}
+
+// userPassword extracts username and password (password may itself contain
+// colons when it was not percent-encoded).
+func userPassword(u *url.URL) (string, string) {
+	if u.User == nil {
+		return "", ""
+	}
+	pw, _ := u.User.Password()
+	return u.User.Username(), pw
+}
+
+// passwordOnly extracts a password-only userinfo (anytls/trojan style),
+// tolerating unencoded colons inside the password.
+func passwordOnly(u *url.URL) string {
+	user, pw := userPassword(u)
+	if pw != "" {
+		return user + ":" + pw
+	}
+	return user
+}
+
+func tlsFromQuery(q url.Values, host string) *TLS {
+	tls := &TLS{
+		Enabled:    true,
+		ServerName: firstNonEmpty(q.Get("sni"), q.Get("peer"), q.Get("servername"), host),
+		Insecure: truthy(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure"),
+			q.Get("allow_insecure"), q.Get("skip-cert-verify"))),
+		Fingerprint: q.Get("fp"),
+	}
+	if alpn := q.Get("alpn"); alpn != "" {
+		tls.ALPN = splitCSV(alpn)
+	}
+	return tls
+}
+
+// parseAnyTLS: anytls://password@host:port?sni=&insecure=&alpn=#name
+func parseAnyTLS(raw string) (Node, error) {
+	u, err := parseURL(raw)
+	if err != nil {
+		return Node{}, err
+	}
+	host, port, err := hostPort(u, 443)
+	if err != nil {
+		return Node{}, err
+	}
+	password := passwordOnly(u)
+	q := u.Query()
+	if password == "" {
+		password = q.Get("password")
+	}
+	if password == "" {
+		return Node{}, errf("missing_password", "anytls URI without password")
+	}
+	n := Node{
+		Name: nameOr(u, host), Protocol: ProtoAnyTLS, Server: host, Port: port,
+		Password: password, TLS: tlsFromQuery(q, host), Raw: raw,
+	}
+	n.SetExtra("idle_session_check_interval", q.Get("idle_session_check_interval"))
+	n.SetExtra("idle_session_timeout", q.Get("idle_session_timeout"))
+	n.SetExtra("min_idle_session", q.Get("min_idle_session"))
+	return n, nil
+}
+
+// parseHysteria: hysteria://host:port?auth=&upmbps=&downmbps=&obfs=&sni=
+// &insecure=#name (Hysteria v1; auth_str accepted as alias for auth).
+func parseHysteria(raw string) (Node, error) {
+	u, err := parseURL(raw)
+	if err != nil {
+		return Node{}, err
+	}
+	host, port, err := hostPort(u, 443)
+	if err != nil {
+		return Node{}, err
+	}
+	q := u.Query()
+	auth := firstNonEmpty(q.Get("auth"), q.Get("auth_str"), passwordOnly(u))
+	n := Node{
+		Name: nameOr(u, host), Protocol: ProtoHysteria, Server: host, Port: port,
+		Password: auth, TLS: tlsFromQuery(q, host), Raw: raw,
+	}
+	n.SetExtra("auth_str", auth)
+	n.SetExtra("obfs", q.Get("obfs"))
+	// sing-box requires explicit bandwidth for hysteria v1; default 100/100.
+	n.SetExtra("up_mbps", firstNonEmpty(q.Get("upmbps"), q.Get("up_mbps"), q.Get("up"), "100"))
+	n.SetExtra("down_mbps", firstNonEmpty(q.Get("downmbps"), q.Get("down_mbps"), q.Get("down"), "100"))
+	n.SetExtra("server_ports", firstNonEmpty(q.Get("mport"), q.Get("ports")))
+	return n, nil
+}
+
+// parseSSH: ssh://user:pass@host:22#name, optional ?private_key= carrying a
+// base64-encoded or URL-encoded PEM private key.
+func parseSSH(raw string) (Node, error) {
+	u, err := parseURL(raw)
+	if err != nil {
+		return Node{}, err
+	}
+	host, port, err := hostPort(u, 22)
+	if err != nil {
+		return Node{}, err
+	}
+	user, password := userPassword(u)
+	q := u.Query()
+	if user == "" {
+		user = q.Get("user")
+	}
+	if user == "" {
+		return Node{}, errf("missing_username", "ssh URI without username")
+	}
+	n := Node{
+		Name: nameOr(u, host), Protocol: ProtoSSH, Server: host, Port: port,
+		Username: user, Password: password, Raw: raw,
+	}
+	n.SetExtra("private_key", firstNonEmpty(q.Get("private_key"), q.Get("private-key")))
+	n.SetExtra("private_key_passphrase", q.Get("private_key_passphrase"))
+	n.SetExtra("host_key", q.Get("host_key"))
+	if n.Password == "" && n.Extra["private_key"] == "" {
+		return Node{}, errf("missing_password", "ssh URI without password or private_key")
+	}
+	return n, nil
+}
+
+// parseNaive: naive+https://user:pass@host:443#name and naive+quic://...
+func parseNaive(raw string) (Node, error) {
+	u, err := parseURL(raw)
+	if err != nil {
+		return Node{}, err
+	}
+	host, port, err := hostPort(u, 443)
+	if err != nil {
+		return Node{}, err
+	}
+	user, password := userPassword(u)
+	q := u.Query()
+	n := Node{
+		Name: nameOr(u, host), Protocol: ProtoNaive, Server: host, Port: port,
+		Username: user, Password: password, TLS: tlsFromQuery(q, host), Raw: raw,
+	}
+	if schemeOf(raw) == "naive+quic" || truthy(q.Get("quic")) {
+		n.SetExtra("quic", "true")
+	}
+	return n, nil
+}
+
+// parseShadowTLS: shadowtls://password@host:port?sni=&version=3
+// &inner=<url-encoded inner URI, usually ss://>#name
+func parseShadowTLS(raw string) (Node, error) {
+	u, err := parseURL(raw)
+	if err != nil {
+		return Node{}, err
+	}
+	host, port, err := hostPort(u, 443)
+	if err != nil {
+		return Node{}, err
+	}
+	q := u.Query()
+	password := firstNonEmpty(passwordOnly(u), q.Get("password"))
+	inner := q.Get("inner")
+	if inner == "" {
+		return Node{}, errf("missing_inner", "shadowtls URI without inner= config URI")
+	}
+	if _, err := ParseURI(inner); err != nil {
+		return Node{}, errf("invalid_inner", "shadowtls inner config is not a supported URI")
+	}
+	version := firstNonEmpty(q.Get("version"), "3")
+	if version != "1" && version != "2" && version != "3" {
+		return Node{}, errf("invalid_version", "shadowtls version must be 1, 2 or 3")
+	}
+	n := Node{
+		Name: nameOr(u, host), Protocol: ProtoShadowTLS, Server: host, Port: port,
+		Password: password, TLS: tlsFromQuery(q, host), Raw: raw,
+	}
+	n.SetExtra("version", version)
+	n.SetExtra("inner_uri", inner)
+	return n, nil
 }
