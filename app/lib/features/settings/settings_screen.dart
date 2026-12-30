@@ -5,10 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/dns_leak.dart';
 import '../../core/models.dart';
 import '../../core/providers.dart';
 import '../../core/secure_store.dart';
+import '../../design/liquid_glass.dart';
 import '../../l10n/app_strings.dart';
+import 'package:url_launcher/url_launcher.dart';
+
 import '../shared/state_views.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -26,6 +30,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final _splitController = TextEditingController();
   bool _controllersSeeded = false;
   bool _warpRegistering = false;
+  bool _dnsLeakRunning = false;
+  DnsLeakResult? _dnsLeakResult;
+  bool _dnsLeakFailed = false;
   double? _jitterDraft;
   double? _updateHoursDraft;
   final Map<String, Timer> _debounceTimers = <String, Timer>{};
@@ -315,6 +322,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
+            runSpacing: 8,
             children: <Widget>[
               ChoiceChip(
                 label: Text(strings.systemLanguage),
@@ -322,39 +330,64 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 onSelected: (_) =>
                     save((s) => s.copyWith(localeChoice: 'system')),
               ),
-              ChoiceChip(
-                label: const Text('English'),
-                selected: settings.localeChoice == 'en',
-                onSelected: (_) => save((s) => s.copyWith(localeChoice: 'en')),
-              ),
-              ChoiceChip(
-                label: const Text('فارسی'),
-                selected: settings.localeChoice == 'fa',
-                onSelected: (_) => save((s) => s.copyWith(localeChoice: 'fa')),
-              ),
+              for (final entry in AppStrings.languageNames.entries)
+                ChoiceChip(
+                  label: Text(entry.value),
+                  selected: settings.localeChoice == entry.key,
+                  onSelected: (_) =>
+                      save((s) => s.copyWith(localeChoice: entry.key)),
+                ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           Text(strings.theme),
           const SizedBox(height: 8),
-          SegmentedButton<String>(
-            segments: <ButtonSegment<String>>[
-              ButtonSegment<String>(
-                value: 'dark',
-                label: Text(strings.themeDark),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: <Widget>[
+              _ThemeSwatch(
+                label: strings.themeSystem,
+                colors: const <Color>[Color(0xFF0E7C86), Color(0xFFF7EAD2)],
+                selected: settings.themeMode == 'system',
+                onTap: () => save((s) => s.copyWith(themeMode: 'system')),
               ),
-              ButtonSegment<String>(
-                value: 'light',
-                label: Text(strings.themeLight),
-              ),
-              ButtonSegment<String>(
-                value: 'system',
-                label: Text(strings.themeSystem),
-              ),
+              for (final palette in GlassPalettes.all)
+                _ThemeSwatch(
+                  label: switch (palette.id) {
+                    'midnight' => strings.themeMidnight,
+                    'indigo' => strings.themeIndigo,
+                    'petroleum' => strings.themePetroleum,
+                    'cream' => strings.themeCream,
+                    'rose' => strings.themeRose,
+                    'ocean' => strings.themeOcean,
+                    'aurora' => strings.themeAurora,
+                    'sunset' => strings.themeSunset,
+                    'lavender' => strings.themeLavender,
+                    'snow' => strings.themeSnow,
+                    _ => strings.themeForest,
+                  },
+                  colors: palette.blobs,
+                  selected: settings.themeMode == palette.id,
+                  onTap: () => save((s) => s.copyWith(themeMode: palette.id)),
+                ),
             ],
-            selected: <String>{settings.themeMode},
-            onSelectionChanged: (selection) =>
-                save((s) => s.copyWith(themeMode: selection.first)),
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(strings.killSwitch),
+            subtitle: Text(strings.killSwitchHint),
+            value: settings.killSwitch,
+            onChanged: (value) => save((s) => s.copyWith(killSwitch: value)),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(strings.windowsSystemProxy),
+            subtitle: Text(strings.windowsSystemProxyHint),
+            value: settings.windowsSystemProxy,
+            onChanged: (value) =>
+                save((s) => s.copyWith(windowsSystemProxy: value)),
           ),
           const SizedBox(height: 12),
           Text(
@@ -377,6 +410,108 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               );
               setState(() => _updateHoursDraft = null);
             },
+          ),
+          const Divider(height: 32),
+          _SectionTitle(strings.autoFailover),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(strings.autoFailover),
+            subtitle: Text(strings.autoFailoverHint),
+            value: settings.autoFailover,
+            onChanged: (value) => save((s) => s.copyWith(autoFailover: value)),
+          ),
+          if (settings.routingPreset == RoutingPreset.smart)
+            Text(strings.smartRoutingHint),
+          const SizedBox(height: 8),
+          _SectionTitle(strings.dnsLeakTest),
+          Text(strings.dnsLeakHint),
+          const SizedBox(height: 8),
+          FilledButton.tonalIcon(
+            onPressed: _dnsLeakRunning ? null : () => _runDnsLeakTest(),
+            icon: _dnsLeakRunning
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.dns_outlined),
+            label: Text(strings.dnsLeakRun),
+          ),
+          if (_dnsLeakFailed)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(strings.dnsLeakFailed),
+            ),
+          if (_dnsLeakResult != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                Icon(
+                  _dnsLeakResult!.leakSuspected
+                      ? Icons.warning_amber_outlined
+                      : Icons.verified_user_outlined,
+                  color: _dnsLeakResult!.leakSuspected
+                      ? Theme.of(context).colorScheme.error
+                      : Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _dnsLeakResult!.leakSuspected
+                        ? strings.dnsLeakWarn
+                        : strings.dnsLeakOk,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+              ],
+            ),
+            if (_dnsLeakResult!.exitIp != null)
+              Text(
+                '${strings.exitIpLabel}: ${_dnsLeakResult!.exitIp}'
+                '${_dnsLeakResult!.exitCountry != null ? ' (${_dnsLeakResult!.exitCountry})' : ''}',
+              ),
+            Text('${strings.dnsResolversLabel}:'),
+            for (final resolver in _dnsLeakResult!.resolvers)
+              Text(
+                '• ${resolver.ip}'
+                '${resolver.country != null ? ' — ${resolver.country}' : ''}'
+                '${resolver.asn != null ? ' (${resolver.asn})' : ''}',
+              ),
+          ],
+          const Divider(height: 32),
+          _SectionTitle(strings.providerImport),
+          Text(strings.providerImportHint),
+          const SizedBox(height: 8),
+          Text(strings.providerWireGuardHint),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              FilledButton.tonalIcon(
+                onPressed: () => launchUrl(
+                  Uri.parse('https://windscribe.com/getconfig/wireguard'),
+                  mode: LaunchMode.externalApplication,
+                ),
+                icon: const Icon(Icons.open_in_new),
+                label: const Text('Windscribe'),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () => launchUrl(
+                  Uri.parse(
+                    'https://my.surfshark.com/vpn/manual-setup/main/wireguard',
+                  ),
+                  mode: LaunchMode.externalApplication,
+                ),
+                icon: const Icon(Icons.open_in_new),
+                label: const Text('Surfshark'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            strings.openGenerator,
+            style: Theme.of(context).textTheme.bodySmall,
           ),
           const Divider(height: 32),
           Row(
@@ -415,6 +550,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       RoutingPreset.bypassIran => strings.routingBypassIran,
       RoutingPreset.bypassLan => strings.routingBypassLan,
       RoutingPreset.adBlock => strings.routingAdBlock,
+      RoutingPreset.smart => strings.smartRouting,
     };
   }
 
@@ -434,6 +570,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             splitTunnelApps: <String>[...s.splitTunnelApps, value],
           ),
         );
+  }
+
+  Future<void> _runDnsLeakTest() async {
+    setState(() {
+      _dnsLeakRunning = true;
+      _dnsLeakFailed = false;
+    });
+    try {
+      final result = await DnsLeakTester.run();
+      if (!mounted) return;
+      setState(() => _dnsLeakResult = result);
+    } on Object catch (e) {
+      ref.read(diagnosticsLogProvider).add('dns leak test failed: $e');
+      if (!mounted) return;
+      setState(() => _dnsLeakFailed = true);
+    } finally {
+      if (mounted) setState(() => _dnsLeakRunning = false);
+    }
   }
 
   Future<void> _registerWarp(AppSettings settings) async {
@@ -532,6 +686,72 @@ class _DiagnosticsViewer extends ConsumerWidget {
           entries[index],
           style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
         ),
+      ),
+    );
+  }
+}
+
+/// Liquid Glass theme picker swatch: gradient orb + label, ring when
+/// selected.
+class _ThemeSwatch extends StatelessWidget {
+  const _ThemeSwatch({
+    required this.label,
+    required this.colors,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final List<Color> colors;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOutBack,
+            width: 54,
+            height: 54,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: colors,
+              ),
+              border: Border.all(
+                color: selected ? scheme.primary : Colors.white24,
+                width: selected ? 3 : 1,
+              ),
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: colors.first.withValues(alpha: 0.45),
+                  blurRadius: 16,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            child: selected
+                ? const Icon(Icons.check, color: Colors.white, size: 24)
+                : null,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ],
       ),
     );
   }

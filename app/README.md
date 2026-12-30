@@ -4,17 +4,25 @@ Flutter client for Android, Windows, macOS, Linux, and iOS.
 
 ## Layout
 
-- `lib/main.dart` — ProviderScope, Material 3 light/dark/system themes,
-  EN/FA locales (FA is RTL), bottom navigation Home / Profiles / Settings,
-  Windows tray wiring.
+- `lib/main.dart` — ProviderScope, Liquid Glass shell (animated blob
+  background, floating pill navigation), 10 locales (FA/AR are RTL),
+  bottom navigation Home / Profiles / Settings, Windows tray wiring.
+- `lib/design/liquid_glass.dart` — Apple Liquid Glass design system:
+  11 palettes (Midnight, Indigo, Petroleum, Ocean, Aurora, Sunset, Rose,
+  Forest, Cream, Lavender, Snow), refractive glass cards, HIG type scale.
 - `lib/l10n/app_strings.dart` — hand-rolled localization (no gen-l10n
-  codegen), EN/FA maps with parity tests.
+  codegen), 10 language maps (en/fa/ru/ar/tr/de/es/fr/zh/pt) with
+  parity tests.
 - `lib/core/` — models, SQLite (sqflite; FFI factory on desktop),
   secure-storage wrapper, `CoreBridge` (MethodChannel `unigate/core` on
   Android/iOS; real `dart:ffi` bindings to the `UniGate*` c-shared
   exports on desktop), clipboard import classification, log redaction,
   traffic aggregation + session flush tracker, subscription auto-update
-  scheduler, Riverpod providers.
+  scheduler, DNS leak tester (`dns_leak.dart`, bash.ws based, opt-in),
+  Riverpod providers. Settings include Auto Failover (urltest group over
+  the active profile), Smart Routing preset, kill switch, split
+  tunneling, Windows system-proxy fallback and a guided Windscribe /
+  Surfshark import (official WireGuard/OpenVPN config files).
 - `lib/features/home|profiles|settings/` — screens. Routing, WARP and
   Gaming settings live as sections of the Settings screen.
 - `lib/platform/` — Windows system-proxy fallback (real WinINET registry
@@ -93,13 +101,16 @@ Releases are tag-driven; see the root README and
 - **Windows TUN/Wintun:** the core DLL is loaded and driven over FFI, but
   TUN elevation/Wintun behaviour and the tray/proxy code have not been
   exercised on a real Windows machine yet (no Windows in the dev
-  environment). System-proxy fallback is implemented but not yet wired
-  into the connect flow as an automatic fallback.
-- **Desktop FFI calls are synchronous** on the calling isolate (probe and
-  subscription fetch can block the UI briefly); Android offloads to a
+  environment). The system-proxy fallback is wired into the connect
+  flow behind the "Windows system proxy" setting (previous proxy values
+  are restored on disconnect).
+- ~~**Desktop FFI calls are synchronous**~~ — desktop core calls run on
+  a worker isolate (`lib/core/ffi_worker.dart`); Android offloads to a
   background executor.
-- Split-tunnel app selection is passed to the core config but not applied
-  to the Android `VpnService.Builder` per-package lists yet.
+- ~~Split-tunnel app selection is not applied to the Android
+  `VpnService.Builder`~~ — applied: `UniGateVpnService.applySplitTunnel`
+  mirrors include/exclude packages from the config (kill switch clears
+  the exclude list in the core builder).
 - iOS/macOS/Linux runners are not generated/wired to the core yet.
 
 ## Rules

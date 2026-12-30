@@ -41,6 +41,7 @@ const (
 	WarnWarpUDPUnsupported   = "warp_udp_unsupported"
 	WarnTransportUnsupported = "transport_unsupported"
 	WarnGamingJitterLock     = "gaming_jitter_lock"
+	WarnOutlinePrefix        = "outline_prefix_unsupported"
 )
 
 // DefaultWarpSmartDomains are routed through WARP in smart mode: services
@@ -129,6 +130,12 @@ type Settings struct {
 	Selected string        `json:"selected,omitempty"` // node name or tag (manual)
 	Platform string        `json:"platform,omitempty"` // android|ios|windows|linux|darwin
 	Gaming   bool          `json:"gaming,omitempty"`
+
+	// KillSwitch removes every direct-egress rule (bypass presets,
+	// custom direct domains/IPs, split-tunnel excludes) and forces
+	// strict_route, so traffic can only leave through the tunnel or
+	// not at all.
+	KillSwitch bool `json:"kill_switch,omitempty"`
 
 	Routing     RoutingSettings     `json:"routing,omitempty"`
 	Warp        WarpSettings        `json:"warp,omitempty"`
@@ -245,9 +252,14 @@ func SupportsUDP(n parser.Node) bool {
 		return false
 	}
 	switch n.Protocol {
-	case parser.ProtoHysteria2, parser.ProtoTUIC, parser.ProtoWireGuard,
-		parser.ProtoTrojan, parser.ProtoShadowsocks:
+	case parser.ProtoHysteria2, parser.ProtoHysteria, parser.ProtoTUIC,
+		parser.ProtoWireGuard, parser.ProtoTrojan, parser.ProtoShadowsocks,
+		parser.ProtoShadowTLS:
 		return n.Network != "tcp"
+	case parser.ProtoNaive:
+		return n.Extra["quic"] == "true"
+	case parser.ProtoOpenVPN:
+		return n.Extra["proto"] != "tcp"
 	case parser.ProtoSOCKS:
 		return n.Extra["version"] != "4"
 	case parser.ProtoVLESS, parser.ProtoVMess:
@@ -285,7 +297,7 @@ func Build(s Settings) (Result, error) {
 	var outbounds []any
 	var endpoints []any
 	for i, node := range s.Nodes {
-		obj, isEndpoint, nodeWarnings, err := NodeOutbound(node, tags[i], s.Gaming)
+		obj, extras, isEndpoint, nodeWarnings, err := NodeOutbounds(node, tags[i], s.Gaming)
 		if err != nil {
 			return Result{}, err
 		}
@@ -294,6 +306,9 @@ func Build(s Settings) (Result, error) {
 			endpoints = append(endpoints, obj)
 		} else {
 			outbounds = append(outbounds, obj)
+			for _, extra := range extras {
+				outbounds = append(outbounds, extra)
+			}
 		}
 	}
 
@@ -554,7 +569,7 @@ func buildInbounds(s Settings) []any {
 		tun := map[string]any{
 			"type": "tun", "tag": "tun-in", "address": address, "mtu": mtu,
 			"auto_route":   boolOr(s.TUN.AutoRoute, true),
-			"strict_route": boolOr(s.TUN.StrictRoute, true),
+			"strict_route": s.KillSwitch || boolOr(s.TUN.StrictRoute, true),
 			"stack":        stack,
 			// Explicit hijack mode: sing-box only derives the TUN DNS
 			// hijack addresses (next address after each TUN address,
@@ -572,7 +587,7 @@ func buildInbounds(s Settings) []any {
 		if len(s.SplitTunnel.IncludePackages) > 0 {
 			tun["include_package"] = s.SplitTunnel.IncludePackages
 		}
-		if len(s.SplitTunnel.ExcludePackages) > 0 {
+		if len(s.SplitTunnel.ExcludePackages) > 0 && !s.KillSwitch {
 			tun["exclude_package"] = s.SplitTunnel.ExcludePackages
 		}
 		inbounds = append(inbounds, tun)
@@ -608,12 +623,12 @@ func buildDNS(s Settings, activeTag, finalTag string) map[string]any {
 		localDNSServer(s),
 	}
 	var rules []any
-	if s.Routing.BypassIran {
+	if s.Routing.BypassIran && !s.KillSwitch {
 		rules = append(rules, map[string]any{
 			"rule_set": []string{"geosite-ir"}, "server": "dns-local",
 		})
 	}
-	if domains := normalizeDomains(s.Routing.DirectDomains); len(domains) > 0 {
+	if domains := normalizeDomains(s.Routing.DirectDomains); len(domains) > 0 && !s.KillSwitch {
 		rules = append(rules, map[string]any{
 			"domain_suffix": domains, "server": "dns-local",
 		})
@@ -678,7 +693,7 @@ func buildRoute(s Settings, activeTag, finalTag, warpMode string) map[string]any
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
 	)
 
-	if s.Routing.BypassPrivate {
+	if s.Routing.BypassPrivate && !s.KillSwitch {
 		addRuleSet("geoip-private", ruleSetGeoIPPriv)
 		rules = append(rules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 		rules = append(rules, map[string]any{"rule_set": []string{"geoip-private"}, "outbound": "direct"})
@@ -689,7 +704,7 @@ func buildRoute(s Settings, activeTag, finalTag, warpMode string) map[string]any
 			"rule_set": []string{"geosite-category-ads-all"}, "outbound": "block",
 		})
 	}
-	if s.Routing.BypassIran {
+	if s.Routing.BypassIran && !s.KillSwitch {
 		addRuleSet("geosite-ir", ruleSetGeositeIR)
 		addRuleSet("geoip-ir", ruleSetGeoIPIR)
 		rules = append(rules, map[string]any{
@@ -698,7 +713,7 @@ func buildRoute(s Settings, activeTag, finalTag, warpMode string) map[string]any
 	}
 
 	// Split tunnel processes (desktop).
-	if len(s.SplitTunnel.ExcludeProcesses) > 0 {
+	if len(s.SplitTunnel.ExcludeProcesses) > 0 && !s.KillSwitch {
 		rules = append(rules, map[string]any{
 			"process_name": s.SplitTunnel.ExcludeProcesses, "outbound": "direct",
 		})
@@ -716,10 +731,10 @@ func buildRoute(s Settings, activeTag, finalTag, warpMode string) map[string]any
 	if ips := normalizeIPs(s.Routing.BlockIPs); len(ips) > 0 {
 		rules = append(rules, map[string]any{"ip_cidr": ips, "outbound": "block"})
 	}
-	if domains := normalizeDomains(s.Routing.DirectDomains); len(domains) > 0 {
+	if domains := normalizeDomains(s.Routing.DirectDomains); len(domains) > 0 && !s.KillSwitch {
 		rules = append(rules, map[string]any{"domain_suffix": domains, "outbound": "direct"})
 	}
-	if ips := normalizeIPs(s.Routing.DirectIPs); len(ips) > 0 {
+	if ips := normalizeIPs(s.Routing.DirectIPs); len(ips) > 0 && !s.KillSwitch {
 		rules = append(rules, map[string]any{"ip_cidr": ips, "outbound": "direct"})
 	}
 	if domains := normalizeDomains(s.Routing.ProxyDomains); len(domains) > 0 {

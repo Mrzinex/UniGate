@@ -175,7 +175,7 @@ class UsageDay {
       UsageDay(day: day, upBytes: upBytes + up, downBytes: downBytes + down);
 }
 
-enum RoutingPreset { global, bypassIran, bypassLan, adBlock }
+enum RoutingPreset { global, bypassIran, bypassLan, adBlock, smart }
 
 enum WarpMode { all, sensitive }
 
@@ -198,11 +198,14 @@ class AppSettings {
     this.aggressiveKeepalive = true,
     this.gameAppsOnly = false,
     this.subscriptionUpdateHours = 12,
+    this.killSwitch = false,
+    this.windowsSystemProxy = false,
+    this.autoFailover = false,
     this.activeNodeId,
     this.activeProfileId,
   });
 
-  /// 'system' (follow device), 'en' or 'fa'. Explicit user choice only;
+  /// 'system' (follow device) or a supported language code. Explicit
   /// the default follows the device locale.
   final String localeChoice;
   final String themeMode;
@@ -221,6 +224,19 @@ class AppSettings {
   final bool aggressiveKeepalive;
   final bool gameAppsOnly;
   final int subscriptionUpdateHours;
+
+  /// Strict-route kill switch: traffic is blocked rather than leaked
+  /// outside the tunnel when the node drops.
+  final bool killSwitch;
+
+  /// Windows only: point the per-user system proxy at the core's mixed
+  /// inbound while connected (fallback when TUN is unavailable).
+  final bool windowsSystemProxy;
+
+  /// Auto Failover: build the core config with every node from the
+  /// active profile in a urltest group, so traffic moves to the next
+  /// fastest node automatically when the active one drops.
+  final bool autoFailover;
   final String? activeNodeId;
   final String? activeProfileId;
 
@@ -242,6 +258,9 @@ class AppSettings {
     bool? aggressiveKeepalive,
     bool? gameAppsOnly,
     int? subscriptionUpdateHours,
+    bool? killSwitch,
+    bool? windowsSystemProxy,
+    bool? autoFailover,
     String? activeNodeId,
     String? activeProfileId,
     bool clearActiveNode = false,
@@ -266,6 +285,9 @@ class AppSettings {
       gameAppsOnly: gameAppsOnly ?? this.gameAppsOnly,
       subscriptionUpdateHours:
           subscriptionUpdateHours ?? this.subscriptionUpdateHours,
+      killSwitch: killSwitch ?? this.killSwitch,
+      windowsSystemProxy: windowsSystemProxy ?? this.windowsSystemProxy,
+      autoFailover: autoFailover ?? this.autoFailover,
       activeNodeId:
           clearActiveNode ? null : (activeNodeId ?? this.activeNodeId),
       activeProfileId:
@@ -292,6 +314,9 @@ class AppSettings {
         'aggressiveKeepalive': aggressiveKeepalive,
         'gameAppsOnly': gameAppsOnly,
         'subscriptionUpdateHours': subscriptionUpdateHours,
+        'killSwitch': killSwitch,
+        'windowsSystemProxy': windowsSystemProxy,
+        'autoFailover': autoFailover,
         'activeNodeId': activeNodeId,
         'activeProfileId': activeProfileId,
       };
@@ -324,6 +349,9 @@ class AppSettings {
       gameAppsOnly: json['gameAppsOnly'] as bool? ?? false,
       subscriptionUpdateHours:
           (json['subscriptionUpdateHours'] as num?)?.toInt() ?? 12,
+      killSwitch: json['killSwitch'] as bool? ?? false,
+      windowsSystemProxy: json['windowsSystemProxy'] as bool? ?? false,
+      autoFailover: json['autoFailover'] as bool? ?? false,
       activeNodeId: json['activeNodeId'] as String?,
       activeProfileId: json['activeProfileId'] as String?,
     );
@@ -338,7 +366,20 @@ class AppSettings {
 /// from an explicit pick, so it stays explicit.
 String _localeChoiceFromJson(Map<String, dynamic> json) {
   final choice = json['localeChoice'] as String?;
-  if (choice == 'en' || choice == 'fa' || choice == 'system') {
+  const supported = <String>{
+    'system',
+    'en',
+    'fa',
+    'ru',
+    'ar',
+    'tr',
+    'de',
+    'es',
+    'fr',
+    'zh',
+    'pt',
+  };
+  if (supported.contains(choice)) {
     return choice!;
   }
   final legacy = json['localeCode'] as String?;

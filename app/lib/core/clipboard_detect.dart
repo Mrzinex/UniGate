@@ -17,6 +17,20 @@ const _nodeSchemes = <String>{
   'socks',
   'socks5',
   'http-proxy',
+  'anytls',
+  'naive+https',
+  'naive+quic',
+  'shadowtls',
+  'ssh',
+  'masque',
+  'slipnet',
+  'slipnet-enc',
+  'slipnet-bundle-enc',
+  'ssconf',
+  'ssd',
+  'hiddify',
+  'nekobox',
+  'sn',
 };
 
 ImportKind classifyImport(String rawInput) {
@@ -24,6 +38,26 @@ ImportKind classifyImport(String rawInput) {
   if (raw.isEmpty) return ImportKind.unknown;
 
   if (_looksLikeWireGuardConf(raw)) return ImportKind.wireguardConf;
+
+  // Structured formats the core parser understands: sing-box / Xray /
+  // SIP008 JSON, Clash YAML, Surge/Loon/Quantumult X INI profiles and
+  // OpenVPN .ovpn files. The core does the real parsing and reports
+  // precise errors; this gate only decides "worth trying".
+  final lowerRaw = raw.toLowerCase();
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    return ImportKind.singleUri;
+  }
+  if (lowerRaw.contains('proxies:') ||
+      lowerRaw.contains('[proxy]') ||
+      lowerRaw.contains('[server_local]') ||
+      lowerRaw.contains('[server_remote]') ||
+      (lowerRaw.contains('remote ') && lowerRaw.contains('client'))) {
+    return ImportKind.singleUri;
+  }
+  // NetMod nm-*:// links.
+  if (lowerRaw.startsWith('nm-') && lowerRaw.contains('://')) {
+    return ImportKind.singleUri;
+  }
 
   final lines = raw
       .split(RegExp(r'\r?\n'))

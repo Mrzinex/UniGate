@@ -78,6 +78,13 @@ type clashProxy struct {
 	DisableSNI        bool        `yaml:"disable-sni"`
 	ReduceRTT         bool        `yaml:"reduce-rtt"`
 	HeartbeatInterval flexInt     `yaml:"heartbeat-interval"`
+	AuthStr           string      `yaml:"auth-str"`
+	Auth              string      `yaml:"auth"`
+	Quic              bool        `yaml:"quic"`
+	PrivateKeyPass    string      `yaml:"private-key-passphrase"`
+	IdleCheck         string      `yaml:"idle-session-check-interval"`
+	IdleTimeout       string      `yaml:"idle-session-timeout"`
+	MinIdle           flexInt     `yaml:"min-idle-session"`
 
 	RealityOpts *struct {
 		PublicKey string `yaml:"public-key"`
@@ -185,6 +192,9 @@ func clashToNode(p clashProxy) (Node, error) {
 			return Node{}, errf("unsupported_ss_method", "method %q", p.Cipher)
 		}
 		n.SetExtra("plugin", p.Plugin)
+		if strings.EqualFold(p.Plugin, "shadow-tls") {
+			return clashShadowTLS(p, n)
+		}
 	case "hysteria2", "hy2":
 		n.Protocol = ProtoHysteria2
 		if p.Password == "" {
@@ -207,6 +217,35 @@ func clashToNode(p clashProxy) (Node, error) {
 		n.SetExtra("udp_relay_mode", p.UDPRelayMode)
 		if p.ReduceRTT {
 			n.SetExtra("zero_rtt", "true")
+		}
+	case "anytls":
+		n.Protocol = ProtoAnyTLS
+		if p.Password == "" {
+			return Node{}, errf("missing_password", "anytls proxy without password")
+		}
+		n.SetExtra("idle_session_check_interval", p.IdleCheck)
+		n.SetExtra("idle_session_timeout", p.IdleTimeout)
+		if p.MinIdle != 0 {
+			n.SetExtra("min_idle_session", strconv.Itoa(int(p.MinIdle)))
+		}
+	case "hysteria":
+		n.Protocol = ProtoHysteria
+		n.Password = firstNonEmpty(p.AuthStr, p.Auth, p.Password)
+		n.SetExtra("auth_str", n.Password)
+		n.SetExtra("obfs", p.Obfs)
+		n.SetExtra("up_mbps", strconv.Itoa(firstPositive(int(p.UpMbps), 100)))
+		n.SetExtra("down_mbps", strconv.Itoa(firstPositive(int(p.DownMbps), 100)))
+	case "ssh":
+		n.Protocol = ProtoSSH
+		n.SetExtra("private_key", p.PrivateKey)
+		n.SetExtra("private_key_passphrase", p.PrivateKeyPass)
+		if p.Username == "" {
+			return Node{}, errf("missing_username", "ssh proxy without username")
+		}
+	case "naive":
+		n.Protocol = ProtoNaive
+		if p.Quic {
+			n.SetExtra("quic", "true")
 		}
 	case "socks5", "socks":
 		n.Protocol = ProtoSOCKS
@@ -263,7 +302,8 @@ func clashToNode(p clashProxy) (Node, error) {
 
 	// TLS: trojan/hy2/tuic always; others when tls: true or reality-opts set.
 	needsTLS := p.TLS || p.RealityOpts != nil ||
-		n.Protocol == ProtoTrojan || n.Protocol == ProtoHysteria2 || n.Protocol == ProtoTUIC
+		n.Protocol == ProtoTrojan || n.Protocol == ProtoHysteria2 || n.Protocol == ProtoTUIC ||
+		n.Protocol == ProtoAnyTLS || n.Protocol == ProtoHysteria || n.Protocol == ProtoNaive
 	if needsTLS {
 		tls := &TLS{
 			Enabled:     true,
@@ -346,4 +386,41 @@ func clashWireGuard(p clashProxy) (*WGConfig, error) {
 		Reserved:            p.Reserved,
 	}}
 	return wg, nil
+}
+
+// clashShadowTLS converts a Clash ss proxy with plugin: shadow-tls into a
+// shadowtls Node whose inner_uri is the plain ss config. plugin-opts carry
+// host (SNI), password and version; the outer server/port are the ss ones.
+func clashShadowTLS(p clashProxy, ss Node) (Node, error) {
+	opts, _ := p.PluginOpts.(map[string]any)
+	get := func(key string) string {
+		if v, ok := opts[key].(string); ok {
+			return v
+		}
+		return ""
+	}
+	inner := ss
+	inner.Extra = nil
+	innerURI, err := nodeToShareURI(inner)
+	if err != nil {
+		return Node{}, err
+	}
+	version := "3"
+	if v, ok := opts["version"].(int); ok && v != 0 {
+		version = strconv.Itoa(v)
+	} else if v := get("version"); v != "" {
+		version = v
+	}
+	n := Node{
+		Name: ss.Name, Protocol: ProtoShadowTLS, Server: p.Server, Port: int(p.Port),
+		Password: get("password"),
+		TLS: &TLS{
+			Enabled:    true,
+			ServerName: firstNonEmpty(get("host"), p.ServerName, p.SNI, p.Server),
+			Insecure:   p.SkipCertVerify,
+		},
+	}
+	n.SetExtra("version", version)
+	n.SetExtra("inner_uri", innerURI)
+	return n, nil
 }
